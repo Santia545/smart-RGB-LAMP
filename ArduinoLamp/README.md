@@ -21,12 +21,12 @@ Brightness is a PWM multiplier applied to each color channel: `channel × bright
 2. Open `ArduinoLamp.ino`.
 3. Upload the contents of `ArduinoLamp/data` to the ESP32 LittleFS filesystem using an ESP32 LittleFS upload tool. Select a partition scheme with enough filesystem space; the sketch reports a filesystem error rather than formatting the filesystem if it cannot mount.
 4. Upload the sketch.
-5. On first boot, open the Serial Monitor at 115200 baud. Connect to the `SmartRGBLamp-Setup` access point using the temporary password printed there, browse to `http://192.168.4.1/`, and save the home Wi-Fi credentials. On successful connection, open `http://smart-rgb-lamp.local/` or the ESP32's IP address.
+5. On first boot, open the Serial Monitor at 115200 baud. Connect to the `SmartRGBLamp-Setup` access point using the temporary password printed there. The captive portal should open automatically; if it does not, visit `http://192.168.4.1/`. Save the home Wi-Fi credentials. On successful connection, open `http://smart-rgb-lamp.local/` or the ESP32's IP address. Use **Restablecer Wi-Fi de la lampara** on the control page to erase the saved credentials and restart into setup mode.
 
-The firmware uses the ESP32 Arduino core's Wi-Fi, `WebServer`, `Preferences`, mDNS, and LittleFS APIs; no external Arduino libraries are required. The UI assets must be uploaded separately to LittleFS.
+The firmware uses the ESP32 Arduino core's Wi-Fi, `WebServer`, `DNSServer`, `Preferences`, mDNS, and LittleFS APIs; no external Arduino libraries are required. The UI assets must be uploaded separately to LittleFS.
 
 ## Effects
 
-All effects, including microphone sampling, are updated from `loop()` using elapsed-time checks. The firmware does not use audio interrupts or blocking `delay()` calls. Available modes are static RGB, rainbow, color sequence, breathing, audio-reactive brightness with optional clap shutoff and ambient calibration, soft/hard pulse, and candle flicker with optional color temperature.
+All effects, including microphone sampling, are updated from `loop()` without blocking delays. The firmware uses a 128-sample Hann-windowed FFT to save a clap spectrum when **Grabar muestra de aplauso** is pressed; clap shutoff then requires both the configured loudness threshold and a spectral match. Record the clap again after changing rooms or microphone placement. The audio effect also has an optional IIR low-pass bass response, in addition to its overall audio-reactive brightness.
 
 The sketches in `effectstoinclude` are retained as reference prototypes; Arduino IDE does not compile files in that subdirectory as part of this sketch.

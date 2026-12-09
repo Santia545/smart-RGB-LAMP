@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <LittleFS.h>
 #include <Preferences.h>
@@ -7,15 +8,19 @@
 #include <esp_system.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 constexpr uint8_t RED_PIN = 25;
 constexpr uint8_t GREEN_PIN = 26;
 constexpr uint8_t BLUE_PIN = 27;
 constexpr uint8_t MICROPHONE_PIN = 34;
 constexpr uint8_t MAX_SEQUENCE_LENGTH = 12;
-constexpr uint32_t AUDIO_SAMPLE_INTERVAL_MS = 1;
+constexpr uint32_t AUDIO_SAMPLE_INTERVAL_US = 250;
 constexpr uint32_t EFFECT_RENDER_INTERVAL_MS = 5;
 constexpr uint32_t CALIBRATION_DURATION_MS = 5000;
+constexpr uint32_t CLAP_TRAINING_DURATION_MS = 8000;
+constexpr uint16_t FFT_SAMPLE_COUNT = 128;
+constexpr uint8_t CLAP_SPECTRAL_BANDS = 8;
 constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 12000;
 constexpr char MDNS_HOSTNAME[] = "smart-rgb-lamp";
 constexpr char SETUP_AP_SSID[] = "SmartRGBLamp-Setup";
@@ -52,6 +57,7 @@ struct LampState {
   uint16_t clapThreshold;
   uint8_t microphoneGainTenths;
   bool clapEnabled;
+  bool bassReactive;
   uint16_t pulseBpm;
   bool pulseSoft;
   bool candleFlicker;
@@ -62,6 +68,7 @@ struct LampState {
 };
 
 WebServer server(80);
+DNSServer dnsServer;
 Preferences preferences;
 LampState lamp;
 File uploadFile;
@@ -72,15 +79,25 @@ bool setupAccessPoint = false;
 bool restartPending = false;
 uint32_t restartAt = 0;
 
-uint32_t lastAudioSampleAt = 0;
+uint32_t lastAudioSampleAtMicros = 0;
 uint32_t lastEffectRenderAt = 0;
 float microphoneBaseline = 0;
 float microphoneEnvelope = 0;
+float microphoneBassLowPass = 0;
+float microphoneBassEnvelope = 0;
 float currentMicrophoneAmplitude = 0;
 bool microphoneBaselineReady = false;
-bool clapCandidate = false;
 bool clapLatched = false;
-uint32_t clapCandidateAt = 0;
+int16_t microphoneSamples[FFT_SAMPLE_COUNT] = {};
+uint16_t microphoneSampleHead = 0;
+uint16_t microphoneSampleCount = 0;
+float clapTemplate[CLAP_SPECTRAL_BANDS] = {};
+bool clapTemplateValid = false;
+bool clapTrainingRunning = false;
+bool clapTrainingComplete = false;
+bool clapTrainingFailed = false;
+bool clapTrainingTimedOut = false;
+uint32_t clapTrainingStartedAt = 0;
 
 bool calibrationRunning = false;
 bool calibrationComplete = false;
@@ -128,6 +145,7 @@ void initializeLampState() {
   lamp.clapThreshold = 265;
   lamp.microphoneGainTenths = 10;
   lamp.clapEnabled = false;
+  lamp.bassReactive = false;
   lamp.pulseBpm = 60;
   lamp.pulseSoft = true;
   lamp.candleFlicker = true;
@@ -306,6 +324,8 @@ bool parseLampUpdate(LampState &candidate) {
   if (server.hasArg("microphoneGain")) candidate.microphoneGainTenths = static_cast<uint8_t>(value);
   if (!parseBooleanArgument("clapEnabled", booleanValue)) return false;
   if (server.hasArg("clapEnabled")) candidate.clapEnabled = booleanValue;
+  if (!parseBooleanArgument("bassReactive", booleanValue)) return false;
+  if (server.hasArg("bassReactive")) candidate.bassReactive = booleanValue;
 
   if (!parseIntegerArgument("pulseBpm", 10, 300, value)) return false;
   if (server.hasArg("pulseBpm")) candidate.pulseBpm = static_cast<uint16_t>(value);
@@ -365,6 +385,10 @@ void handleLampStatus() {
   body += effectName(lamp.effect);
   body += "\",\"brightness\":";
   body += String(lamp.brightness);
+  body += ",\"bassReactive\":";
+  body += lamp.bassReactive ? "true" : "false";
+  body += ",\"clapTemplateReady\":";
+  body += clapTemplateValid ? "true" : "false";
   body += "}";
   server.send(200, "application/json", body);
 }
@@ -388,6 +412,153 @@ void handleCalibrationStatus() {
   server.send(200, "application/json", body);
 }
 
+bool computeClapSpectrum(float *features) {
+  if (microphoneSampleCount < FFT_SAMPLE_COUNT) {
+    return false;
+  }
+
+  float real[FFT_SAMPLE_COUNT];
+  float imaginary[FFT_SAMPLE_COUNT] = {};
+  for (uint16_t index = 0; index < FFT_SAMPLE_COUNT; index++) {
+    uint16_t sampleIndex = (microphoneSampleHead + index) % FFT_SAMPLE_COUNT;
+    float window = 0.5f - 0.5f * cosf(6.2831853f * index / (FFT_SAMPLE_COUNT - 1));
+    real[index] = microphoneSamples[sampleIndex] * window;
+  }
+
+  uint16_t reversed = 0;
+  for (uint16_t index = 1; index < FFT_SAMPLE_COUNT; index++) {
+    uint16_t bit = FFT_SAMPLE_COUNT >> 1;
+    while (reversed & bit) {
+      reversed ^= bit;
+      bit >>= 1;
+    }
+    reversed ^= bit;
+    if (index < reversed) {
+      float realValue = real[index];
+      real[index] = real[reversed];
+      real[reversed] = realValue;
+    }
+  }
+
+  for (uint16_t size = 2; size <= FFT_SAMPLE_COUNT; size <<= 1) {
+    float angle = -6.2831853f / size;
+    float stepReal = cosf(angle);
+    float stepImaginary = sinf(angle);
+    for (uint16_t start = 0; start < FFT_SAMPLE_COUNT; start += size) {
+      float factorReal = 1.0f;
+      float factorImaginary = 0.0f;
+      uint16_t halfSize = size >> 1;
+      for (uint16_t offset = 0; offset < halfSize; offset++) {
+        uint16_t even = start + offset;
+        uint16_t odd = even + halfSize;
+        float oddReal = factorReal * real[odd] - factorImaginary * imaginary[odd];
+        float oddImaginary = factorReal * imaginary[odd] + factorImaginary * real[odd];
+        real[odd] = real[even] - oddReal;
+        imaginary[odd] = imaginary[even] - oddImaginary;
+        real[even] += oddReal;
+        imaginary[even] += oddImaginary;
+        float nextFactorReal = factorReal * stepReal - factorImaginary * stepImaginary;
+        factorImaginary = factorReal * stepImaginary + factorImaginary * stepReal;
+        factorReal = nextFactorReal;
+      }
+    }
+  }
+
+  const uint8_t bandEdges[CLAP_SPECTRAL_BANDS + 1] = {1, 4, 7, 11, 16, 23, 31, 41, 64};
+  float total = 0;
+  for (uint8_t band = 0; band < CLAP_SPECTRAL_BANDS; band++) {
+    float energy = 0;
+    for (uint8_t bin = bandEdges[band]; bin < bandEdges[band + 1]; bin++) {
+      energy += sqrtf(real[bin] * real[bin] + imaginary[bin] * imaginary[bin]);
+    }
+    features[band] = energy;
+    total += energy;
+  }
+  if (total <= 0.001f) {
+    return false;
+  }
+  for (uint8_t band = 0; band < CLAP_SPECTRAL_BANDS; band++) {
+    features[band] /= total;
+  }
+  return true;
+}
+
+bool saveClapTemplate() {
+  if (!preferences.begin("lamp-audio", false)) {
+    return false;
+  }
+  size_t savedBytes = preferences.putBytes("clapSpectrum", clapTemplate, sizeof(clapTemplate));
+  preferences.end();
+  return savedBytes == sizeof(clapTemplate);
+}
+
+void loadClapTemplate() {
+  if (!preferences.begin("lamp-audio", true)) {
+    Serial.println("Could not open clap calibration storage");
+    return;
+  }
+  if (preferences.getBytesLength("clapSpectrum") == sizeof(clapTemplate)) {
+    size_t readBytes = preferences.getBytes("clapSpectrum", clapTemplate, sizeof(clapTemplate));
+    if (readBytes == sizeof(clapTemplate)) {
+      float total = 0;
+      clapTemplateValid = true;
+      for (uint8_t band = 0; band < CLAP_SPECTRAL_BANDS; band++) {
+        if (isnan(clapTemplate[band]) || isinf(clapTemplate[band]) || clapTemplate[band] < 0) {
+          clapTemplateValid = false;
+          break;
+        }
+        total += clapTemplate[band];
+      }
+      clapTemplateValid = clapTemplateValid && fabsf(total - 1.0f) < 0.05f;
+    }
+  }
+  preferences.end();
+}
+
+float clapSpectrumSimilarity(const float *features) {
+  float dotProduct = 0;
+  float sampleMagnitude = 0;
+  float templateMagnitude = 0;
+  for (uint8_t band = 0; band < CLAP_SPECTRAL_BANDS; band++) {
+    dotProduct += features[band] * clapTemplate[band];
+    sampleMagnitude += features[band] * features[band];
+    templateMagnitude += clapTemplate[band] * clapTemplate[band];
+  }
+  if (sampleMagnitude <= 0 || templateMagnitude <= 0) {
+    return 0;
+  }
+  return dotProduct / sqrtf(sampleMagnitude * templateMagnitude);
+}
+
+void handleStartClapTraining() {
+  clapTemplateValid = false;
+  clapTrainingRunning = true;
+  clapTrainingComplete = false;
+  clapTrainingFailed = false;
+  clapTrainingTimedOut = false;
+  clapTrainingStartedAt = millis();
+  server.send(202, "text/plain", "Clap recording started");
+}
+
+void handleClapTrainingStatus() {
+  const char *status = "idle";
+  if (clapTrainingRunning) {
+    status = "waiting";
+  } else if (clapTrainingComplete) {
+    status = "complete";
+  } else if (clapTrainingFailed) {
+    status = "failed";
+  } else if (clapTrainingTimedOut) {
+    status = "timeout";
+  }
+  String body = "{\"status\":\"";
+  body += status;
+  body += "\",\"ready\":";
+  body += clapTemplateValid ? "true" : "false";
+  body += "}";
+  server.send(200, "application/json", body);
+}
+
 String contentTypeForPath(const String &path) {
   if (path.endsWith(".html")) return "text/html";
   if (path.endsWith(".css")) return "text/css";
@@ -400,6 +571,10 @@ String contentTypeForPath(const String &path) {
 }
 
 void serveFile(String path) {
+  if (setupAccessPoint) {
+    server.send_P(200, "text/html", WIFI_SETUP_PAGE);
+    return;
+  }
   if (!filesystemReady) {
     server.send(503, "text/plain", "LittleFS is unavailable");
     return;
@@ -433,6 +608,10 @@ void handleRoot() {
 }
 
 void handleNotFound() {
+  if (setupAccessPoint && server.method() == HTTP_GET) {
+    server.send_P(200, "text/html", WIFI_SETUP_PAGE);
+    return;
+  }
   if (server.method() != HTTP_GET) {
     server.send(405, "text/plain", "Method not allowed");
     return;
@@ -606,6 +785,8 @@ void configureRoutes() {
   server.on("/lampStatus", HTTP_GET, handleLampStatus);
   server.on("/calibrateAudio", HTTP_POST, handleStartCalibration);
   server.on("/calibrationStatus", HTTP_GET, handleCalibrationStatus);
+  server.on("/trainClap", HTTP_POST, handleStartClapTraining);
+  server.on("/clapTrainingStatus", HTTP_GET, handleClapTrainingStatus);
   server.on("/upload", HTTP_POST, handleUploadResult, handleUpload);
   server.on("/deleteAllFiles", HTTP_DELETE, handleDeleteAllUploads);
   server.on("/deleteWifiConfig", HTTP_DELETE, handleDeleteWiFiConfig);
@@ -627,6 +808,9 @@ void connectNetwork() {
     if (WiFi.softAP(SETUP_AP_SSID, fallbackPassword)) {
       Serial.printf("Connect to Wi-Fi %s with password %s, then open http://192.168.4.1/\n",
                     SETUP_AP_SSID, fallbackPassword);
+      if (!dnsServer.start(53, "*", WiFi.softAPIP())) {
+        Serial.println("Failed to start captive portal DNS");
+      }
     } else {
       Serial.println("Failed to start Wi-Fi setup access point");
     }
@@ -668,6 +852,9 @@ void connectNetwork() {
   }
   Serial.printf("Connect to Wi-Fi %s with password %s, then open http://192.168.4.1/\n",
                 SETUP_AP_SSID, apPassword);
+  if (!dnsServer.start(53, "*", WiFi.softAPIP())) {
+    Serial.println("Failed to start captive portal DNS");
+  }
 }
 
 RgbColor rainbowColor(uint16_t hue) {
@@ -737,9 +924,14 @@ uint8_t effectBrightness(uint32_t now, RgbColor &color) {
     }
     case EffectMode::Audio: {
       float gainedLevel = microphoneEnvelope * lamp.microphoneGainTenths / 10.0f;
-      if (gainedLevel <= lamp.microphoneSensitivity) return 0;
       float range = 1023.0f - lamp.microphoneSensitivity;
-      float level = (gainedLevel - lamp.microphoneSensitivity) / range;
+      float level = fmaxf(0.0f, (gainedLevel - lamp.microphoneSensitivity) / range);
+      if (lamp.bassReactive) {
+        float bassLevel = microphoneBassEnvelope * lamp.microphoneGainTenths / 10.0f;
+        bassLevel = fmaxf(0.0f, (bassLevel - lamp.microphoneSensitivity * 0.5f) / range);
+        level = level * 0.65f + bassLevel * 1.4f;
+      }
+      if (level <= 0) return 0;
       return static_cast<uint8_t>(40 + fminf(1.0f, level) * 215);
     }
     case EffectMode::Pulse: {
@@ -798,21 +990,31 @@ void writeLampOutput(RgbColor color, uint8_t effectLevel) {
 }
 
 void updateMicrophone(uint32_t now) {
-  if (static_cast<uint32_t>(now - lastAudioSampleAt) < AUDIO_SAMPLE_INTERVAL_MS) {
+  uint32_t sampleTime = micros();
+  if (static_cast<uint32_t>(sampleTime - lastAudioSampleAtMicros) < AUDIO_SAMPLE_INTERVAL_US) {
     return;
   }
-  lastAudioSampleAt = now;
+  lastAudioSampleAtMicros = sampleTime;
 
   int raw = analogRead(MICROPHONE_PIN);
   if (!microphoneBaselineReady) {
     microphoneBaseline = raw;
     microphoneBaselineReady = true;
   } else {
-    microphoneBaseline += (raw - microphoneBaseline) * 0.02f;
+    microphoneBaseline += (raw - microphoneBaseline) * 0.001f;
   }
 
-  currentMicrophoneAmplitude = fabsf(raw - microphoneBaseline) / 4.0f;
-  microphoneEnvelope += (currentMicrophoneAmplitude - microphoneEnvelope) * 0.25f;
+  float centeredSample = raw - microphoneBaseline;
+  currentMicrophoneAmplitude = fabsf(centeredSample) / 4.0f;
+  microphoneEnvelope += (currentMicrophoneAmplitude - microphoneEnvelope) * 0.01f;
+  microphoneBassLowPass += (centeredSample - microphoneBassLowPass) * 0.14f;
+  float bassAmplitude = fabsf(microphoneBassLowPass) / 4.0f;
+  microphoneBassEnvelope += (bassAmplitude - microphoneBassEnvelope) * 0.01f;
+  microphoneSamples[microphoneSampleHead] = static_cast<int16_t>(constrain(static_cast<int>(centeredSample), -2048, 2047));
+  microphoneSampleHead = (microphoneSampleHead + 1) % FFT_SAMPLE_COUNT;
+  if (microphoneSampleCount < FFT_SAMPLE_COUNT) {
+    microphoneSampleCount++;
+  }
 
   if (calibrationRunning) {
     calibrationAmplitudeSum += microphoneEnvelope;
@@ -825,27 +1027,42 @@ void updateMicrophone(uint32_t now) {
     }
   }
 
-  if (!lamp.clapEnabled || lamp.effect != EffectMode::Audio || !lamp.on) {
-    clapCandidate = false;
+  if (clapTrainingRunning) {
+    if (static_cast<uint32_t>(now - clapTrainingStartedAt) >= CLAP_TRAINING_DURATION_MS) {
+      clapTrainingRunning = false;
+      clapTrainingTimedOut = true;
+    } else if (currentMicrophoneAmplitude >= fmaxf(
+                   12.0f,
+                   lamp.clapThreshold * 5.0f / lamp.microphoneGainTenths)) {
+      float features[CLAP_SPECTRAL_BANDS];
+      if (computeClapSpectrum(features)) {
+        memcpy(clapTemplate, features, sizeof(clapTemplate));
+        if (saveClapTemplate()) {
+          clapTemplateValid = true;
+          clapTrainingComplete = true;
+        } else {
+          Serial.println("Could not save clap calibration");
+          clapTrainingFailed = true;
+        }
+        clapTrainingRunning = false;
+      }
+    }
+  }
+
+  if (!lamp.clapEnabled || lamp.effect != EffectMode::Audio || !lamp.on || !clapTemplateValid) {
     if (currentMicrophoneAmplitude < lamp.clapThreshold * 0.5f) clapLatched = false;
     return;
   }
 
   float clapLevel = currentMicrophoneAmplitude * lamp.microphoneGainTenths / 10.0f;
   if (clapLevel >= lamp.clapThreshold && !clapLatched) {
-    if (!clapCandidate) {
-      clapCandidate = true;
-      clapCandidateAt = now;
-    } else if (static_cast<uint32_t>(now - clapCandidateAt) >= 5) {
+    clapLatched = true;
+    float features[CLAP_SPECTRAL_BANDS];
+    if (computeClapSpectrum(features) && clapSpectrumSimilarity(features) >= 0.82f) {
       lamp.on = false;
-      clapLatched = true;
-      clapCandidate = false;
     }
   } else if (clapLevel < lamp.clapThreshold * 0.5f) {
-    clapCandidate = false;
     clapLatched = false;
-  } else {
-    clapCandidate = false;
   }
 }
 
@@ -858,6 +1075,7 @@ void updateEffects(uint32_t now) {
 void setup() {
   Serial.begin(115200);
   initializeLampState();
+  loadClapTemplate();
 
   pinMode(RED_PIN, OUTPUT);
   pinMode(GREEN_PIN, OUTPUT);
@@ -885,6 +1103,9 @@ void setup() {
 }
 
 void loop() {
+  if (setupAccessPoint) {
+    dnsServer.processNextRequest();
+  }
   server.handleClient();
   uint32_t now = millis();
   updateMicrophone(now);

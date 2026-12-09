@@ -217,9 +217,13 @@
                 <div class="switch-container" style="align-self: flex-start;">
                     <p id="info">Apagar con Aplauso</p>
                     <label class="switch">
-                        <input type="checkbox" id="clapSwitch" onchange="onClapSwitchChange(event)">
+                        <input type="checkbox" id="clapSwitch" onchange="onClapSwitchChange(event)" disabled>
                         <span class="slider"></span>
                     </label>
+                </div>
+                <div>
+                    <button type="button" id="trainClapButton" onclick="trainClap()">Grabar muestra de aplauso</button>
+                    <output id="clapTrainingStatus" aria-live="polite">Graba un aplauso para distinguirlo de otros sonidos.</output>
                 </div>
                 <div>
                     <label for="clapVolumeSlider">Calibra el volumen al que se apaga la lampara:</label>
@@ -238,10 +242,16 @@
                     <label for="micSensitivitySlider">Calibra la sensibilidad del micrófono:</label>
                     <input type="range" min="30" max="500" step="1" value="30" id="micSensitivitySlider"
                         onchange="onMicSensitivityChange(event)">
-                    <!-- TODO: Implement automatic calibration dialog confirmation with instructions -->
                     <button style="margin: 10px 0px;" id="calibrateButton" onclick="calibrateClapVolume()">Calibrar
                         Sensibilidad Automaticamente</button>
                     <output id="calibrationStatus" aria-live="polite"></output>
+                </div>
+                <div class="switch-container">
+                    <p id="info">Respuesta adicional a bajos (filtro IIR)</p>
+                    <label class="switch">
+                        <input type="checkbox" id="bassReactive" onchange="onBassReactiveChange(event)">
+                        <span class="slider"></span>
+                    </label>
                 </div>
             </div>
             <div class="pulse-tab">
@@ -281,6 +291,7 @@
                     oninput="onColorTemperatureInput(event)" onchange="onColorTemperatureChange(event)" disabled>
             </div>
         </div>
+        <button type="button" id="resetWifiButton" onclick="resetWifiConfiguration()">Restablecer Wi-Fi de la lampara</button>
     </div>
 </body>
 
