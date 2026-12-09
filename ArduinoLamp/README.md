@@ -27,6 +27,6 @@ The firmware uses the ESP32 Arduino core's Wi-Fi, `WebServer`, `DNSServer`, `Pre
 
 ## Effects
 
-All effects, including microphone sampling, are updated from `loop()` without blocking delays. The firmware uses a 128-sample Hann-windowed FFT to save a clap spectrum when **Grabar muestra de aplauso** is pressed; clap shutoff then requires both the configured loudness threshold and a spectral match. Record the clap again after changing rooms or microphone placement. The audio effect also has an optional IIR low-pass bass response, in addition to its overall audio-reactive brightness.
+All effects, including microphone sampling, are updated from `loop()` using elapsed-time checks. The firmware does not use audio interrupts or blocking `delay()` calls. Available modes are static RGB, rainbow, color sequence, breathing, audio-reactive brightness with optional clap shutoff and ambient calibration, soft/hard pulse, and candle flicker with optional color temperature.
 
 The sketches in `effectstoinclude` are retained as reference prototypes; Arduino IDE does not compile files in that subdirectory as part of this sketch.

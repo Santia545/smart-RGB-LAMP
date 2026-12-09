@@ -11,8 +11,6 @@ const lampStatus = {
     clapThreshold: 265,
     microphoneGain: 10,
     clapEnabled: false,
-    bassReactive: false,
-    clapTemplateReady: false,
     pulseBpm: 60,
     pulseSoft: true,
     candleFlicker: true,
@@ -61,7 +59,6 @@ function buildLampFormData() {
     form.set("clapThreshold", lampStatus.clapThreshold);
     form.set("microphoneGain", lampStatus.microphoneGain);
     form.set("clapEnabled", lampStatus.clapEnabled ? "1" : "0");
-    form.set("bassReactive", lampStatus.bassReactive ? "1" : "0");
     form.set("pulseBpm", lampStatus.pulseBpm);
     form.set("pulseSoft", lampStatus.pulseSoft ? "1" : "0");
     form.set("candleFlicker", lampStatus.candleFlicker ? "1" : "0");
@@ -285,18 +282,8 @@ function onBreatheSpeedChange(event) {
 }
 
 function onClapSwitchChange(event) {
-    if (event.target.checked && !lampStatus.clapTemplateReady) {
-        event.target.checked = false;
-        setConnectionStatus("Primero graba una muestra de aplauso", true);
-        return;
-    }
     lampStatus.clapEnabled = event.target.checked;
     document.getElementById("clapVolumeSlider").disabled = !lampStatus.clapEnabled;
-    sendDataToEsp();
-}
-
-function onBassReactiveChange(event) {
-    lampStatus.bassReactive = event.target.checked;
     sendDataToEsp();
 }
 
@@ -354,57 +341,6 @@ async function pollCalibrationStatus() {
     statusOutput.value = `Umbral calibrado: ${result.threshold}`;
     button.disabled = false;
     sendDataToEsp();
-}
-
-async function trainClap() {
-    const status = document.getElementById("clapTrainingStatus");
-    const button = document.getElementById("trainClapButton");
-    button.disabled = true;
-    status.value = "Preparado: aplaude una vez ahora (tienes 8 segundos)";
-    try {
-        const response = await fetch("/trainClap", { method: "POST" });
-        if (!response.ok) {
-            throw new Error(`HTTP ${response.status}`);
-        }
-        await pollClapTrainingStatus();
-    } catch (error) {
-        console.error("No se pudo grabar la muestra de aplauso:", error);
-        status.value = `Error: ${error.message}`;
-        button.disabled = false;
-    }
-}
-
-async function pollClapTrainingStatus() {
-    const statusOutput = document.getElementById("clapTrainingStatus");
-    const button = document.getElementById("trainClapButton");
-    const response = await fetch("/clapTrainingStatus");
-    if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-    }
-    const result = await response.json();
-    lampStatus.clapTemplateReady = result.ready === true;
-    if (result.status === "waiting") {
-        statusOutput.value = "Aplaude una vez ahora...";
-        await new Promise(resolve => window.setTimeout(resolve, 300));
-        return pollClapTrainingStatus();
-    }
-    if (result.status === "complete") {
-        statusOutput.value = "Muestra de aplauso guardada.";
-    } else if (result.status === "timeout") {
-        statusOutput.value = "No se detecto el aplauso. Intentalo de nuevo.";
-    } else if (result.status === "failed") {
-        statusOutput.value = "No se pudo guardar la muestra en el dispositivo.";
-    } else {
-        throw new Error("La grabacion no se completo");
-    }
-    document.getElementById("clapSwitch").disabled = !lampStatus.clapTemplateReady;
-    if (!lampStatus.clapTemplateReady) {
-        lampStatus.clapEnabled = false;
-        document.getElementById("clapSwitch").checked = false;
-        document.getElementById("clapVolumeSlider").disabled = true;
-        sendDataToEsp();
-    }
-    button.disabled = false;
 }
 
 async function resetWifiConfiguration() {
@@ -526,14 +462,6 @@ async function syncDeviceStatus() {
         if (typeof status.on === "boolean" && status.on !== lampStatus.on) {
             lampStatus.on = status.on;
             renderPowerState();
-        }
-        if (typeof status.bassReactive === "boolean" && status.bassReactive !== lampStatus.bassReactive) {
-            lampStatus.bassReactive = status.bassReactive;
-            document.getElementById("bassReactive").checked = status.bassReactive;
-        }
-        if (typeof status.clapTemplateReady === "boolean") {
-            lampStatus.clapTemplateReady = status.clapTemplateReady;
-            document.getElementById("clapSwitch").disabled = !status.clapTemplateReady;
         }
     } catch (error) {
         if (!statusPollFailed) {

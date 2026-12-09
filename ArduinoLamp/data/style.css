@@ -72,11 +72,6 @@ button:hover {
     transition: background-color 0.3s ease;
 }
 
-button:disabled {
-    cursor: not-allowed;
-    opacity: 0.55;
-}
-
 button:active {
     background-color: rgb(87, 174, 255);
     transition: background-color 0.1s ease;
@@ -342,12 +337,6 @@ output {
 
 #calibrationStatus {
     min-height: 1em;
-}
-
-#clapTrainingStatus {
-    display: block;
-    min-height: 1em;
-    margin: 8px 0;
 }
 
 #resetWifiButton {
