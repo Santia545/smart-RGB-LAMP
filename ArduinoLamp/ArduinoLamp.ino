@@ -1,157 +1,899 @@
-//this will be used for bluetooth bt-04 module #include <SoftwareSerial.h>
+#include <Arduino.h>
+#include <ESPmDNS.h>
+#include <LittleFS.h>
+#include <Preferences.h>
+#include <WebServer.h>
+#include <WiFi.h>
+#include <esp_system.h>
+#include <math.h>
+#include <stdlib.h>
 
-#define sonidoin 14
-#define brightness 5
-#define redPin 4
-#define greenPin 3
-#define bluePin 2
+constexpr uint8_t RED_PIN = 25;
+constexpr uint8_t GREEN_PIN = 26;
+constexpr uint8_t BLUE_PIN = 27;
+constexpr uint8_t MICROPHONE_PIN = 34;
+constexpr uint8_t MAX_SEQUENCE_LENGTH = 12;
+constexpr uint32_t AUDIO_SAMPLE_INTERVAL_MS = 1;
+constexpr uint32_t EFFECT_RENDER_INTERVAL_MS = 5;
+constexpr uint32_t CALIBRATION_DURATION_MS = 5000;
+constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 12000;
+constexpr char MDNS_HOSTNAME[] = "smart-rgb-lamp";
+constexpr char SETUP_AP_SSID[] = "SmartRGBLamp-Setup";
 
-byte red = 255, green = 255, blue = 255;
-int itime = 10, menu = 2;
-/*
-  void readComms();
-  void breathe();
-  void rainbow();
-  void readSound();
-  int teclado();
-  void interTeclado();*/
+enum class EffectMode : uint8_t {
+  Static,
+  Rainbow,
+  ColorSequence,
+  Breathe,
+  Audio,
+  Pulse,
+  Candle
+};
 
-void setup() {
-  Serial.begin(9600);
+struct RgbColor {
+  uint8_t red;
+  uint8_t green;
+  uint8_t blue;
+};
 
-  pinMode(sonidoin, INPUT_PULLUP);
-  pinMode(brightness, OUTPUT);
-  pinMode(redPin, OUTPUT);
-  pinMode(greenPin, OUTPUT);
-  pinMode(bluePin, OUTPUT);
+struct ColorStep {
+  RgbColor color;
+  uint16_t seconds;
+};
 
-  /*TCCR registro de 16 bits partido en A y B que controla cosas
-    como que clock se usa, si falling edge o raising edge, el preescaler
-    En estas 2 lineas limpiamos el registro en sus 2 bytes*/
-  TCCR5A = 0; //Queda en operacion normal
-  TCCR5B = 0;
-  TCNT5 = 0;   //Contador del timer a 0
-  OCR5A = 1000;//Registro de comparacion cuando el contador llegue a 3200 se produce la interrupcion al timer le toma 0.5 ms llegar a esta cantidad
-  TCCR5B |= 0b00001010; //
-  /*Aqui ponemos del bit 4 al 3 el tipo de waveform generado como la velocidal,
-     en el bit 3 le ponemos que se resetee la cuenta cuando llegue al Borde superior
-     del bit 2 al 0 Que clock usaremos  y el preescaler en este caso usamos el de 16MHz con preescaler de 8*/
-  //TIMSK5 |= 0b00000010;   //Aqui finalmente se activa la interrupcion por comparacion, donde en el bit 2 le decimos que compare al registro b
-  TIMSK5 |= 0b00000000;
+struct LampState {
+  bool on;
+  RgbColor color;
+  uint8_t brightness;
+  EffectMode effect;
+  uint8_t rainbowSpeed;
+  uint8_t breatheSpeed;
+  uint16_t microphoneSensitivity;
+  uint16_t clapThreshold;
+  uint8_t microphoneGainTenths;
+  bool clapEnabled;
+  uint16_t pulseBpm;
+  bool pulseSoft;
+  bool candleFlicker;
+  bool colorTemperatureEnabled;
+  uint16_t colorTemperature;
+  ColorStep sequence[MAX_SEQUENCE_LENGTH];
+  uint8_t sequenceCount;
+};
+
+WebServer server(80);
+Preferences preferences;
+LampState lamp;
+File uploadFile;
+String uploadPath;
+
+bool filesystemReady = false;
+bool setupAccessPoint = false;
+bool restartPending = false;
+uint32_t restartAt = 0;
+
+uint32_t lastAudioSampleAt = 0;
+uint32_t lastEffectRenderAt = 0;
+float microphoneBaseline = 0;
+float microphoneEnvelope = 0;
+float currentMicrophoneAmplitude = 0;
+bool microphoneBaselineReady = false;
+bool clapCandidate = false;
+bool clapLatched = false;
+uint32_t clapCandidateAt = 0;
+
+bool calibrationRunning = false;
+bool calibrationComplete = false;
+uint32_t calibrationStartedAt = 0;
+float calibrationAmplitudeSum = 0;
+uint16_t calibrationSamples = 0;
+
+uint32_t lastRainbowStepAt = 0;
+uint16_t rainbowHue = 0;
+uint32_t sequenceStepStartedAt = 0;
+uint8_t currentSequenceStep = 0;
+uint32_t lastCandleFlickerAt = 0;
+uint16_t candleFlickerInterval = 85;
+uint8_t candleBrightness = 85;
+
+uint8_t lastRedDuty = 0;
+uint8_t lastGreenDuty = 0;
+uint8_t lastBlueDuty = 0;
+bool uploadFailed = false;
+bool uploadRequestStarted = false;
+bool temperatureColorDirty = true;
+RgbColor temperatureColorCache = {255, 249, 253};
+
+const char WIFI_SETUP_PAGE[] PROGMEM = R"rawliteral(
+<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart RGB Lamp Wi-Fi</title>
+<style>body{font:16px Arial;max-width:28rem;margin:3rem auto;padding:0 1rem;background:#181818;color:#eee}
+input,button{box-sizing:border-box;width:100%;padding:.8rem;margin:.5rem 0;border-radius:.5rem}
+button{background:#57aeff;border:0;color:#111;font-weight:bold}</style>
+<h1>Connect Smart RGB Lamp</h1><p>Enter the Wi-Fi network for the lamp.</p>
+<form action="/saveWiFi" method="post">
+<label>Network name<input name="ssid" required maxlength="32"></label>
+<label>Wi-Fi password<input name="password" type="password" minlength="8" maxlength="63"></label>
+<button type="submit">Save and restart</button></form></html>
+)rawliteral";
+
+void initializeLampState() {
+  lamp.on = true;
+  lamp.color = {255, 255, 255};
+  lamp.brightness = 255;
+  lamp.effect = EffectMode::Static;
+  lamp.rainbowSpeed = 10;
+  lamp.breatheSpeed = 10;
+  lamp.microphoneSensitivity = 30;
+  lamp.clapThreshold = 265;
+  lamp.microphoneGainTenths = 10;
+  lamp.clapEnabled = false;
+  lamp.pulseBpm = 60;
+  lamp.pulseSoft = true;
+  lamp.candleFlicker = true;
+  lamp.colorTemperatureEnabled = false;
+  lamp.colorTemperature = 6500;
+  lamp.sequenceCount = 3;
+  lamp.sequence[0] = {{255, 0, 0}, 10};
+  lamp.sequence[1] = {{255, 255, 255}, 10};
+  lamp.sequence[2] = {{0, 255, 0}, 10};
 }
 
-void loop() {
-  if (Serial.available() > 0) {
-    readBluetoothComms();
+bool parseIntegerArgument(const char *name, int minimum, int maximum, int &value) {
+  if (!server.hasArg(name)) {
+    return true;
   }
-  if (menu != 10) {
-    switch (menu) {
-      case 1:
-        //apagar lampara
-        analogWrite(greenPin, 0);
-        analogWrite(redPin, 0);
-        analogWrite(bluePin, 0);        
-        menu = 10;
-        break;
-      case 2:
-        //encender lampara
-        analogWrite(redPin, red);
-        analogWrite(greenPin, green);
-        analogWrite(bluePin, blue);
-        menu = 10;
-        break;
-      case 3:
-        rainbow();
-        break;
-      case 4:
-        breathe();
-        break;
-      case 5:
-        TIMSK5 = 0b00000010;//activa la interrupt del audio
-        menu = 10;
-        break;
-      case 6:
-        TIMSK5 = 0b00000000; //desactiva la interrupt de audio
-        digitalWrite(brightness, LOW);
-        menu = 10;
-        break;
-      case 7: //poner cierto color rgb quiza redirigir al caso 2
-        analogWrite(redPin, red);
-        analogWrite(greenPin, green);
-        analogWrite(bluePin, blue);
-        menu = 10;
-        break;
+
+  String raw = server.arg(name);
+  raw.trim();
+  if (raw.length() == 0) {
+    return false;
+  }
+
+  char *end = nullptr;
+  long parsed = strtol(raw.c_str(), &end, 10);
+  if (end == raw.c_str() || *end != '\0' || parsed < minimum || parsed > maximum) {
+    return false;
+  }
+
+  value = static_cast<int>(parsed);
+  return true;
+}
+
+bool parseBooleanArgument(const char *name, bool &value) {
+  if (!server.hasArg(name)) {
+    return true;
+  }
+
+  String raw = server.arg(name);
+  raw.trim();
+  if (raw == "1" || raw.equalsIgnoreCase("true")) {
+    value = true;
+    return true;
+  }
+  if (raw == "0" || raw.equalsIgnoreCase("false")) {
+    value = false;
+    return true;
+  }
+  return false;
+}
+
+bool parseEffect(const String &name, EffectMode &effect) {
+  if (name == "static") {
+    effect = EffectMode::Static;
+  } else if (name == "rainbow") {
+    effect = EffectMode::Rainbow;
+  } else if (name == "colorSequence") {
+    effect = EffectMode::ColorSequence;
+  } else if (name == "breathe") {
+    effect = EffectMode::Breathe;
+  } else if (name == "audio") {
+    effect = EffectMode::Audio;
+  } else if (name == "pulse") {
+    effect = EffectMode::Pulse;
+  } else if (name == "candle") {
+    effect = EffectMode::Candle;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+int hexDigit(char character) {
+  if (character >= '0' && character <= '9') {
+    return character - '0';
+  }
+  if (character >= 'a' && character <= 'f') {
+    return character - 'a' + 10;
+  }
+  if (character >= 'A' && character <= 'F') {
+    return character - 'A' + 10;
+  }
+  return -1;
+}
+
+bool parseHexColor(const String &value, RgbColor &color) {
+  if (value.length() != 6) {
+    return false;
+  }
+
+  int digits[6];
+  for (uint8_t index = 0; index < 6; index++) {
+    digits[index] = hexDigit(value[index]);
+    if (digits[index] < 0) {
+      return false;
+    }
+  }
+
+  color = {
+    static_cast<uint8_t>(digits[0] * 16 + digits[1]),
+    static_cast<uint8_t>(digits[2] * 16 + digits[3]),
+    static_cast<uint8_t>(digits[4] * 16 + digits[5])
+  };
+  return true;
+}
+
+bool parseSequence(const String &encoded, LampState &candidate) {
+  if (encoded.length() == 0 || encoded.endsWith(",")) {
+    return false;
+  }
+
+  uint8_t count = 0;
+  int start = 0;
+  while (start < encoded.length()) {
+    int separator = encoded.indexOf(',', start);
+    int end = separator < 0 ? encoded.length() : separator;
+    String item = encoded.substring(start, end);
+    int colon = item.indexOf(':');
+    if (colon != 6 || count >= MAX_SEQUENCE_LENGTH) {
+      return false;
+    }
+
+    RgbColor color;
+    if (!parseHexColor(item.substring(0, colon), color)) {
+      return false;
+    }
+
+    String secondsText = item.substring(colon + 1);
+    char *secondsEnd = nullptr;
+    long seconds = strtol(secondsText.c_str(), &secondsEnd, 10);
+    if (secondsEnd == secondsText.c_str() || *secondsEnd != '\0' || seconds < 1 || seconds > 60) {
+      return false;
+    }
+
+    candidate.sequence[count++] = {color, static_cast<uint16_t>(seconds)};
+    if (separator < 0) {
+      break;
+    }
+    start = separator + 1;
+  }
+
+  if (count == 0) {
+    return false;
+  }
+  candidate.sequenceCount = count;
+  return true;
+}
+
+bool parseLampUpdate(LampState &candidate) {
+  int value = 0;
+  bool booleanValue = false;
+  EffectMode effect = candidate.effect;
+
+  if (!parseBooleanArgument("on", candidate.on)
+      || !parseIntegerArgument("red", 0, 255, value)) {
+    return false;
+  }
+  if (server.hasArg("red")) candidate.color.red = static_cast<uint8_t>(value);
+  if (!parseIntegerArgument("green", 0, 255, value)) return false;
+  if (server.hasArg("green")) candidate.color.green = static_cast<uint8_t>(value);
+  if (!parseIntegerArgument("blue", 0, 255, value)) return false;
+  if (server.hasArg("blue")) candidate.color.blue = static_cast<uint8_t>(value);
+  if (!parseIntegerArgument("brightness", 0, 255, value)) return false;
+  if (server.hasArg("brightness")) candidate.brightness = static_cast<uint8_t>(value);
+  if (server.hasArg("effect") && !parseEffect(server.arg("effect"), effect)) return false;
+  candidate.effect = effect;
+
+  if (!parseIntegerArgument("rainbowSpeed", 1, 100, value)) return false;
+  if (server.hasArg("rainbowSpeed")) candidate.rainbowSpeed = static_cast<uint8_t>(value);
+  if (!parseIntegerArgument("breatheSpeed", 1, 100, value)) return false;
+  if (server.hasArg("breatheSpeed")) candidate.breatheSpeed = static_cast<uint8_t>(value);
+  if (!parseIntegerArgument("microphoneSensitivity", 30, 500, value)) return false;
+  if (server.hasArg("microphoneSensitivity")) candidate.microphoneSensitivity = static_cast<uint16_t>(value);
+  if (!parseIntegerArgument("clapThreshold", 30, 500, value)) return false;
+  if (server.hasArg("clapThreshold")) candidate.clapThreshold = static_cast<uint16_t>(value);
+  if (!parseIntegerArgument("microphoneGain", 10, 30, value)) return false;
+  if (server.hasArg("microphoneGain")) candidate.microphoneGainTenths = static_cast<uint8_t>(value);
+  if (!parseBooleanArgument("clapEnabled", booleanValue)) return false;
+  if (server.hasArg("clapEnabled")) candidate.clapEnabled = booleanValue;
+
+  if (!parseIntegerArgument("pulseBpm", 10, 300, value)) return false;
+  if (server.hasArg("pulseBpm")) candidate.pulseBpm = static_cast<uint16_t>(value);
+  if (!parseBooleanArgument("pulseSoft", booleanValue)) return false;
+  if (server.hasArg("pulseSoft")) candidate.pulseSoft = booleanValue;
+  if (!parseBooleanArgument("candleFlicker", booleanValue)) return false;
+  if (server.hasArg("candleFlicker")) candidate.candleFlicker = booleanValue;
+  if (!parseBooleanArgument("colorTemperatureEnabled", booleanValue)) return false;
+  if (server.hasArg("colorTemperatureEnabled")) candidate.colorTemperatureEnabled = booleanValue;
+  if (!parseIntegerArgument("colorTemperature", 1000, 12000, value)) return false;
+  if (server.hasArg("colorTemperature")) candidate.colorTemperature = static_cast<uint16_t>(value);
+
+  if (server.hasArg("sequence") && !parseSequence(server.arg("sequence"), candidate)) {
+    return false;
+  }
+  return true;
+}
+
+void handleLampUpdate() {
+  LampState candidate = lamp;
+  if (!parseLampUpdate(candidate)) {
+    server.send(400, "text/plain", "Invalid lamp settings");
+    return;
+  }
+
+  bool modeChanged = candidate.effect != lamp.effect;
+  bool sequenceChanged = server.hasArg("sequence");
+  bool temperatureChanged = candidate.colorTemperature != lamp.colorTemperature;
+  lamp = candidate;
+  if (temperatureChanged) {
+    temperatureColorDirty = true;
+  }
+  if (modeChanged || sequenceChanged) {
+    currentSequenceStep = 0;
+    sequenceStepStartedAt = millis();
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+String effectName(EffectMode effect) {
+  switch (effect) {
+    case EffectMode::Rainbow: return "rainbow";
+    case EffectMode::ColorSequence: return "colorSequence";
+    case EffectMode::Breathe: return "breathe";
+    case EffectMode::Audio: return "audio";
+    case EffectMode::Pulse: return "pulse";
+    case EffectMode::Candle: return "candle";
+    case EffectMode::Static:
+    default: return "static";
+  }
+}
+
+void handleLampStatus() {
+  String body = "{\"on\":";
+  body += lamp.on ? "true" : "false";
+  body += ",\"effect\":\"";
+  body += effectName(lamp.effect);
+  body += "\",\"brightness\":";
+  body += String(lamp.brightness);
+  body += "}";
+  server.send(200, "application/json", body);
+}
+
+void handleStartCalibration() {
+  calibrationRunning = true;
+  calibrationComplete = false;
+  calibrationStartedAt = millis();
+  calibrationAmplitudeSum = 0;
+  calibrationSamples = 0;
+  server.send(202, "text/plain", "Calibration started");
+}
+
+void handleCalibrationStatus() {
+  String status = calibrationRunning ? "running" : (calibrationComplete ? "complete" : "idle");
+  String body = "{\"status\":\"";
+  body += status;
+  body += "\",\"threshold\":";
+  body += String(lamp.clapThreshold);
+  body += "}";
+  server.send(200, "application/json", body);
+}
+
+String contentTypeForPath(const String &path) {
+  if (path.endsWith(".html")) return "text/html";
+  if (path.endsWith(".css")) return "text/css";
+  if (path.endsWith(".js")) return "application/javascript";
+  if (path.endsWith(".svg")) return "image/svg+xml";
+  if (path.endsWith(".png")) return "image/png";
+  if (path.endsWith(".jpg") || path.endsWith(".jpeg")) return "image/jpeg";
+  if (path.endsWith(".ico")) return "image/x-icon";
+  return "text/plain";
+}
+
+void serveFile(String path) {
+  if (!filesystemReady) {
+    server.send(503, "text/plain", "LittleFS is unavailable");
+    return;
+  }
+
+  if (path == "/fileUploader") {
+    path = "/fileUploader.html";
+  } else if (path == "/") {
+    path = "/index.html";
+  }
+  if (path.indexOf("..") >= 0) {
+    server.send(400, "text/plain", "Invalid path");
+    return;
+  }
+
+  File file = LittleFS.open(path, "r");
+  if (!file || file.isDirectory()) {
+    server.send(404, "text/plain", "File not found");
+    return;
+  }
+  server.streamFile(file, contentTypeForPath(path));
+  file.close();
+}
+
+void handleRoot() {
+  if (setupAccessPoint) {
+    server.send_P(200, "text/html", WIFI_SETUP_PAGE);
+    return;
+  }
+  serveFile("/");
+}
+
+void handleNotFound() {
+  if (server.method() != HTTP_GET) {
+    server.send(405, "text/plain", "Method not allowed");
+    return;
+  }
+  serveFile(server.uri());
+}
+
+void handleSaveWiFi() {
+  String ssid = server.arg("ssid");
+  String password = server.arg("password");
+  ssid.trim();
+  if (ssid.length() == 0 || ssid.length() > 32 || password.length() > 63
+      || (password.length() > 0 && password.length() < 8)) {
+    server.send(400, "text/plain", "Invalid Wi-Fi credentials");
+    return;
+  }
+
+  if (!preferences.begin("lamp-network", false)) {
+    server.send(500, "text/plain", "Could not open Wi-Fi settings storage");
+    return;
+  }
+  size_t ssidBytes = preferences.putString("ssid", ssid);
+  size_t passwordBytes = preferences.putString("password", password);
+  preferences.end();
+  if (ssidBytes == 0 || (password.length() > 0 && passwordBytes == 0)) {
+    server.send(500, "text/plain", "Could not save Wi-Fi settings");
+    return;
+  }
+
+  server.send(200, "text/plain", "Wi-Fi settings saved. The lamp is restarting.");
+  restartPending = true;
+  restartAt = millis() + 500;
+}
+
+void handleDeleteAllUploads() {
+  if (!filesystemReady) {
+    server.send(503, "text/plain", "LittleFS is unavailable");
+    return;
+  }
+
+  File directory = LittleFS.open("/uploads");
+  if (!directory || !directory.isDirectory()) {
+    server.send(200, "text/plain", "No uploaded files");
+    return;
+  }
+  bool allRemoved = true;
+  File entry = directory.openNextFile();
+  while (entry) {
+    String path = entry.name();
+    entry.close();
+    if (!LittleFS.remove(path)) {
+      Serial.printf("Failed to remove upload: %s\n", path.c_str());
+      allRemoved = false;
+    }
+    entry = directory.openNextFile();
+  }
+  directory.close();
+  if (!allRemoved) {
+    server.send(500, "text/plain", "One or more uploaded files could not be deleted");
+    return;
+  }
+  server.send(200, "text/plain", "Uploaded files deleted");
+}
+
+void handleListUploads() {
+  if (!filesystemReady) {
+    server.send(503, "text/plain", "LittleFS is unavailable");
+    return;
+  }
+
+  String files;
+  File directory = LittleFS.open("/uploads");
+  if (directory && directory.isDirectory()) {
+    File entry = directory.openNextFile();
+    while (entry) {
+      files += entry.name();
+      files += '\n';
+      entry = directory.openNextFile();
+    }
+    directory.close();
+  }
+  server.send(200, "text/plain", files);
+}
+
+void handleDeleteWiFiConfig() {
+  if (!preferences.begin("lamp-network", false)) {
+    server.send(500, "text/plain", "Could not open Wi-Fi settings storage");
+    return;
+  }
+  bool cleared = preferences.clear();
+  preferences.end();
+  if (!cleared) {
+    server.send(500, "text/plain", "Could not delete Wi-Fi settings");
+    return;
+  }
+  server.send(200, "text/plain", "Wi-Fi settings deleted. The lamp is restarting.");
+  restartPending = true;
+  restartAt = millis() + 500;
+}
+
+void handleUpload() {
+  if (!filesystemReady) {
+    uploadFailed = true;
+    return;
+  }
+
+  HTTPUpload &upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    if (!uploadRequestStarted) {
+      uploadFailed = false;
+      uploadRequestStarted = true;
+    }
+    String filename = upload.filename;
+    filename.replace('\\', '/');
+    int separator = filename.lastIndexOf('/');
+    if (separator >= 0) {
+      filename = filename.substring(separator + 1);
+    }
+    if (filename.length() == 0 || filename.indexOf("..") >= 0) {
+      uploadPath = "";
+      uploadFailed = true;
+      return;
+    }
+    uploadPath = "/uploads/" + filename;
+    uploadFile = LittleFS.open(uploadPath, "w");
+    if (!uploadFile) {
+      Serial.printf("Failed to open upload: %s\n", uploadPath.c_str());
+      uploadFailed = true;
+    }
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (uploadFile && uploadFile.write(upload.buf, upload.currentSize) != upload.currentSize) {
+      Serial.printf("Failed writing upload: %s\n", uploadPath.c_str());
+      uploadFile.close();
+      uploadFailed = true;
+    }
+  } else if (upload.status == UPLOAD_FILE_END || upload.status == UPLOAD_FILE_ABORTED) {
+    if (uploadFile) {
+      uploadFile.close();
+    }
+    if (upload.status == UPLOAD_FILE_ABORTED) {
+      uploadFailed = true;
+      if (uploadPath.length() > 0) {
+        LittleFS.remove(uploadPath);
+      }
     }
   }
 }
 
+void handleUploadResult() {
+  if (!filesystemReady) {
+    server.send(503, "text/plain", "LittleFS is unavailable");
+    uploadRequestStarted = false;
+    return;
+  }
+  if (uploadFailed) {
+    server.send(500, "text/plain", "File upload failed");
+    uploadRequestStarted = false;
+    uploadFailed = false;
+    return;
+  }
+  server.send(200, "text/plain", "Files uploaded successfully");
+  uploadRequestStarted = false;
+  uploadFailed = false;
+}
 
-void readBluetoothComms() { //quiza hacerla interrupcion?
-  String aux = Serial.readString();
-  if (aux == "Apagar") {
-    menu = 1;
-  } else if (aux == "Encender") {
-    menu = 2;
-  } else if (aux == "secuencia1") {
-    menu = 3;
-  } else if (aux == "Breathe") {
-    TIMSK5 = 0b00000000; //desactiva la interrupt de audio
-    menu = 4;
-    digitalWrite(brightness, LOW);
-  } else if (aux == "Audio") {
-    menu = 5;
-  } else if (aux == "OffAudio") {
-    menu = 6;
-  }  else if (aux[0] == 'R') {
-    red = atoi(aux.substring(1, aux.indexOf('G')).c_str());
-    green = atoi(aux.substring(aux.indexOf('G') + 1, aux.indexOf('B')).c_str());
-    blue = atoi(aux.substring(aux.indexOf('B') + 1).c_str());
-    menu = 7;
+void configureRoutes() {
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/fileUploader", HTTP_GET, []() { serveFile("/fileUploader.html"); });
+  server.on("/saveWiFi", HTTP_POST, handleSaveWiFi);
+  server.on("/changeLampStatus", HTTP_POST, handleLampUpdate);
+  server.on("/lampStatus", HTTP_GET, handleLampStatus);
+  server.on("/calibrateAudio", HTTP_POST, handleStartCalibration);
+  server.on("/calibrationStatus", HTTP_GET, handleCalibrationStatus);
+  server.on("/upload", HTTP_POST, handleUploadResult, handleUpload);
+  server.on("/deleteAllFiles", HTTP_DELETE, handleDeleteAllUploads);
+  server.on("/deleteWifiConfig", HTTP_DELETE, handleDeleteWiFiConfig);
+  server.on("/listAllFiles", HTTP_GET, handleListUploads);
+  server.onNotFound(handleNotFound);
+}
+
+void connectNetwork() {
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(MDNS_HOSTNAME);
+
+  if (!preferences.begin("lamp-network", true)) {
+    Serial.println("Could not open Wi-Fi settings storage");
+    setupAccessPoint = true;
+    WiFi.mode(WIFI_AP);
+    char fallbackPassword[9];
+    snprintf(fallbackPassword, sizeof(fallbackPassword), "%08lx", static_cast<unsigned long>(esp_random()));
+    if (WiFi.softAP(SETUP_AP_SSID, fallbackPassword)) {
+      Serial.printf("Connect to Wi-Fi %s with password %s, then open http://192.168.4.1/\n",
+                    SETUP_AP_SSID, fallbackPassword);
+    } else {
+      Serial.println("Failed to start Wi-Fi setup access point");
+    }
+    return;
+  }
+  String ssid = preferences.getString("ssid", "");
+  String password = preferences.getString("password", "");
+  preferences.end();
+
+  if (ssid.length() > 0) {
+    WiFi.begin(ssid.c_str(), password.c_str());
+    uint32_t startedAt = millis();
+    while (WiFi.status() != WL_CONNECTED
+           && static_cast<uint32_t>(millis() - startedAt) < WIFI_CONNECT_TIMEOUT_MS) {
+      yield();
+    }
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    setupAccessPoint = false;
+    Serial.print("Wi-Fi connected: ");
+    Serial.println(WiFi.localIP());
+    if (MDNS.begin(MDNS_HOSTNAME)) {
+      MDNS.addService("http", "tcp", 80);
+      Serial.printf("Open http://%s.local/\n", MDNS_HOSTNAME);
+    } else {
+      Serial.println("mDNS setup failed");
+    }
+    return;
+  }
+
+  setupAccessPoint = true;
+  WiFi.mode(WIFI_AP);
+  char apPassword[9];
+  snprintf(apPassword, sizeof(apPassword), "%08lx", static_cast<unsigned long>(esp_random()));
+  if (!WiFi.softAP(SETUP_AP_SSID, apPassword)) {
+    Serial.println("Failed to start Wi-Fi setup access point");
+    return;
+  }
+  Serial.printf("Connect to Wi-Fi %s with password %s, then open http://192.168.4.1/\n",
+                SETUP_AP_SSID, apPassword);
+}
+
+RgbColor rainbowColor(uint16_t hue) {
+  uint8_t region = hue / 60;
+  uint8_t offset = static_cast<uint8_t>((hue % 60) * 255 / 60);
+  uint8_t inverse = 255 - offset;
+  switch (region) {
+    case 0: return {255, offset, 0};
+    case 1: return {inverse, 255, 0};
+    case 2: return {0, 255, offset};
+    case 3: return {0, inverse, 255};
+    case 4: return {offset, 0, 255};
+    default: return {255, 0, inverse};
   }
 }
 
-void rainbow() {
-  red = 255;
-  green = 0;
-  blue = 0;
-  analogWrite(redPin, 255);
-  analogWrite(greenPin, 0);
-  analogWrite(bluePin, 0);
-  for (int i = 0; i < 255; i++) {
-    red--;
-    green++;
-    analogWrite(redPin, red);
-    analogWrite(greenPin, green);
-    delay(itime);
+RgbColor colorFromTemperature(uint16_t kelvin) {
+  float temperature = kelvin / 100.0f;
+  float red;
+  float green;
+  float blue;
+
+  if (temperature <= 66.0f) {
+    red = 255.0f;
+    green = 99.4708f * logf(temperature) - 161.1196f;
+    blue = temperature <= 19.0f ? 0.0f : 138.5177f * logf(temperature - 10.0f) - 305.0448f;
+  } else {
+    red = 329.6987f * powf(temperature - 60.0f, -0.1332f);
+    green = 288.1222f * powf(temperature - 60.0f, -0.0755f);
+    blue = 255.0f;
   }
-  for (int i = 0; i < 255; i++) {
-    green--;
-    blue++;
-    analogWrite(greenPin, green);
-    analogWrite(bluePin, blue);
-    delay(itime);
-  }
-  for (int i = 0; i < 255; i++) {
-    blue--;
-    red++;
-    analogWrite(bluePin, blue);
-    analogWrite(redPin, red);
-    delay(itime);
+
+  return {
+    static_cast<uint8_t>(constrain(static_cast<int>(red), 0, 255)),
+    static_cast<uint8_t>(constrain(static_cast<int>(green), 0, 255)),
+    static_cast<uint8_t>(constrain(static_cast<int>(blue), 0, 255))
+  };
+}
+
+uint8_t effectBrightness(uint32_t now, RgbColor &color) {
+  switch (lamp.effect) {
+    case EffectMode::Rainbow: {
+      uint32_t interval = static_cast<uint32_t>(map(lamp.rainbowSpeed, 1, 100, 120, 8));
+      if (static_cast<uint32_t>(now - lastRainbowStepAt) >= interval) {
+        lastRainbowStepAt = now;
+        rainbowHue = (rainbowHue + 2) % 360;
+      }
+      color = rainbowColor(rainbowHue);
+      return 255;
+    }
+    case EffectMode::ColorSequence: {
+      if (lamp.sequenceCount == 0) return 0;
+      if (currentSequenceStep >= lamp.sequenceCount) currentSequenceStep = 0;
+      while (static_cast<uint32_t>(now - sequenceStepStartedAt)
+             >= static_cast<uint32_t>(lamp.sequence[currentSequenceStep].seconds) * 1000) {
+        sequenceStepStartedAt += static_cast<uint32_t>(lamp.sequence[currentSequenceStep].seconds) * 1000;
+        currentSequenceStep = (currentSequenceStep + 1) % lamp.sequenceCount;
+      }
+      color = lamp.sequence[currentSequenceStep].color;
+      return 255;
+    }
+    case EffectMode::Breathe: {
+      uint32_t duration = static_cast<uint32_t>(map(lamp.breatheSpeed, 1, 100, 20000, 1000));
+      float phase = static_cast<float>(now % duration) / duration;
+      float wave = (1.0f - cosf(phase * 6.2831853f)) * 0.5f;
+      return static_cast<uint8_t>(32 + wave * 223);
+    }
+    case EffectMode::Audio: {
+      float gainedLevel = microphoneEnvelope * lamp.microphoneGainTenths / 10.0f;
+      if (gainedLevel <= lamp.microphoneSensitivity) return 0;
+      float range = 1023.0f - lamp.microphoneSensitivity;
+      float level = (gainedLevel - lamp.microphoneSensitivity) / range;
+      return static_cast<uint8_t>(40 + fminf(1.0f, level) * 215);
+    }
+    case EffectMode::Pulse: {
+      uint32_t duration = 60000UL / lamp.pulseBpm;
+      float phase = static_cast<float>(now % duration) / duration;
+      if (!lamp.pulseSoft) {
+        return phase < 0.5f ? 255 : 0;
+      }
+      float wave = (1.0f - cosf(phase * 6.2831853f)) * 0.5f;
+      return static_cast<uint8_t>(20 + wave * 235);
+    }
+    case EffectMode::Candle:
+      if (lamp.colorTemperatureEnabled) {
+        if (temperatureColorDirty) {
+          temperatureColorCache = colorFromTemperature(lamp.colorTemperature);
+          temperatureColorDirty = false;
+        }
+        color = temperatureColorCache;
+      }
+      if (lamp.candleFlicker
+          && static_cast<uint32_t>(now - lastCandleFlickerAt) >= candleFlickerInterval) {
+        lastCandleFlickerAt = now;
+        candleFlickerInterval = static_cast<uint16_t>(random(45, 150));
+        candleBrightness = static_cast<uint8_t>(random(58, 101));
+      }
+      return lamp.candleFlicker ? candleBrightness : 255;
+    case EffectMode::Static:
+    default:
+      return 255;
   }
 }
 
-void breathe() {
-  for (int i = 0; i < 255; i++) {
-    analogWrite(brightness, i);
-    delay(itime);
+void writeLampOutput(RgbColor color, uint8_t effectLevel) {
+  uint8_t redDuty = 0;
+  uint8_t greenDuty = 0;
+  uint8_t blueDuty = 0;
+  if (lamp.on) {
+    uint32_t divisor = 255UL * 255UL;
+    redDuty = static_cast<uint8_t>((static_cast<uint32_t>(color.red) * lamp.brightness * effectLevel + divisor / 2) / divisor);
+    greenDuty = static_cast<uint8_t>((static_cast<uint32_t>(color.green) * lamp.brightness * effectLevel + divisor / 2) / divisor);
+    blueDuty = static_cast<uint8_t>((static_cast<uint32_t>(color.blue) * lamp.brightness * effectLevel + divisor / 2) / divisor);
   }
-  for (int i = 255; i > 0; i--) {
-    analogWrite(brightness, i);
-    delay(itime);
+
+  if (redDuty != lastRedDuty) {
+    analogWrite(RED_PIN, redDuty);
+    lastRedDuty = redDuty;
+  }
+  if (greenDuty != lastGreenDuty) {
+    analogWrite(GREEN_PIN, greenDuty);
+    lastGreenDuty = greenDuty;
+  }
+  if (blueDuty != lastBlueDuty) {
+    analogWrite(BLUE_PIN, blueDuty);
+    lastBlueDuty = blueDuty;
   }
 }
 
-ISR(TIMER5_COMPA_vect)
-{
-  digitalWrite(brightness, digitalRead(sonidoin));
+void updateMicrophone(uint32_t now) {
+  if (static_cast<uint32_t>(now - lastAudioSampleAt) < AUDIO_SAMPLE_INTERVAL_MS) {
+    return;
+  }
+  lastAudioSampleAt = now;
+
+  int raw = analogRead(MICROPHONE_PIN);
+  if (!microphoneBaselineReady) {
+    microphoneBaseline = raw;
+    microphoneBaselineReady = true;
+  } else {
+    microphoneBaseline += (raw - microphoneBaseline) * 0.02f;
+  }
+
+  currentMicrophoneAmplitude = fabsf(raw - microphoneBaseline) / 4.0f;
+  microphoneEnvelope += (currentMicrophoneAmplitude - microphoneEnvelope) * 0.25f;
+
+  if (calibrationRunning) {
+    calibrationAmplitudeSum += microphoneEnvelope;
+    calibrationSamples++;
+    if (static_cast<uint32_t>(now - calibrationStartedAt) >= CALIBRATION_DURATION_MS) {
+      float average = calibrationSamples == 0 ? 0 : calibrationAmplitudeSum / calibrationSamples;
+      lamp.clapThreshold = static_cast<uint16_t>(constrain(static_cast<int>(average * 3.0f + 30), 30, 500));
+      calibrationRunning = false;
+      calibrationComplete = true;
+    }
+  }
+
+  if (!lamp.clapEnabled || lamp.effect != EffectMode::Audio || !lamp.on) {
+    clapCandidate = false;
+    if (currentMicrophoneAmplitude < lamp.clapThreshold * 0.5f) clapLatched = false;
+    return;
+  }
+
+  float clapLevel = currentMicrophoneAmplitude * lamp.microphoneGainTenths / 10.0f;
+  if (clapLevel >= lamp.clapThreshold && !clapLatched) {
+    if (!clapCandidate) {
+      clapCandidate = true;
+      clapCandidateAt = now;
+    } else if (static_cast<uint32_t>(now - clapCandidateAt) >= 5) {
+      lamp.on = false;
+      clapLatched = true;
+      clapCandidate = false;
+    }
+  } else if (clapLevel < lamp.clapThreshold * 0.5f) {
+    clapCandidate = false;
+    clapLatched = false;
+  } else {
+    clapCandidate = false;
+  }
+}
+
+void updateEffects(uint32_t now) {
+  RgbColor color = lamp.color;
+  uint8_t level = effectBrightness(now, color);
+  writeLampOutput(color, level);
+}
+
+void setup() {
+  Serial.begin(115200);
+  initializeLampState();
+
+  pinMode(RED_PIN, OUTPUT);
+  pinMode(GREEN_PIN, OUTPUT);
+  pinMode(BLUE_PIN, OUTPUT);
+  pinMode(MICROPHONE_PIN, INPUT);
+  analogReadResolution(12);
+  analogSetPinAttenuation(MICROPHONE_PIN, ADC_11db);
+  analogWrite(RED_PIN, 0);
+  analogWrite(GREEN_PIN, 0);
+  analogWrite(BLUE_PIN, 0);
+
+  randomSeed(esp_random());
+  filesystemReady = LittleFS.begin(false);
+  if (!filesystemReady) {
+    Serial.println("LittleFS mount failed; upload the ArduinoLamp/data filesystem image");
+  } else if (!LittleFS.exists("/uploads")) {
+    if (!LittleFS.mkdir("/uploads")) {
+      Serial.println("Could not create /uploads directory");
+    }
+  }
+
+  configureRoutes();
+  connectNetwork();
+  server.begin();
+}
+
+void loop() {
+  server.handleClient();
+  uint32_t now = millis();
+  updateMicrophone(now);
+  if (static_cast<uint32_t>(now - lastEffectRenderAt) >= EFFECT_RENDER_INTERVAL_MS) {
+    lastEffectRenderAt = now;
+    updateEffects(now);
+  }
+
+  if (restartPending && static_cast<int32_t>(now - restartAt) >= 0) {
+    ESP.restart();
+  }
 }

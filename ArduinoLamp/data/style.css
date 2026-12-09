@@ -327,6 +327,28 @@ output {
     margin: 2px;
 }
 
+#connectionStatus {
+    font-size: 12px;
+}
+
+#connectionStatus.error {
+    color: #ff7777;
+}
+
+#calibrationStatus {
+    min-height: 1em;
+}
+
+.color-container.dragging {
+    opacity: 0.5;
+}
+
+.remove-color {
+    min-height: 28px;
+    max-height: 28px;
+    padding: 2px 8px;
+}
+
 .pulse-tab {
     display: none;
     flex-direction: column;
