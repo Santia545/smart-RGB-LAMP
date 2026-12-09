@@ -11,6 +11,7 @@ const lampStatus = {
     clapThreshold: 265,
     microphoneGain: 10,
     clapEnabled: false,
+    clapTemplateReady: false,
     pulseBpm: 60,
     pulseSoft: true,
     candleFlicker: true,
@@ -343,6 +344,56 @@ async function pollCalibrationStatus() {
     sendDataToEsp();
 }
 
+async function trainClap() {
+    const status = document.getElementById("clapTrainingStatus");
+    const button = document.getElementById("trainClapButton");
+    button.disabled = true;
+    status.value = "Preparado: da una palmada ahora (tienes 8 segundos).";
+    try {
+        const response = await fetch("/trainClap", { method: "POST" });
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+        await pollClapTrainingStatus();
+    } catch (error) {
+        console.error("No se pudo analizar el espectro del aplauso:", error);
+        status.value = `Error: ${error.message}`;
+        button.disabled = false;
+    }
+}
+
+async function pollClapTrainingStatus() {
+    const statusOutput = document.getElementById("clapTrainingStatus");
+    const button = document.getElementById("trainClapButton");
+    const response = await fetch("/clapTrainingStatus");
+    if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+    }
+    const result = await response.json();
+    lampStatus.clapTemplateReady = result.ready === true;
+    if (result.status === "waiting") {
+        statusOutput.value = "Escuchando... da una palmada ahora.";
+        await new Promise(resolve => window.setTimeout(resolve, 300));
+        return pollClapTrainingStatus();
+    }
+    if (result.status === "complete") {
+        statusOutput.value = "Espectro del aplauso guardado.";
+    } else if (result.status === "timeout") {
+        statusOutput.value = "No se detecto una palmada. Intentalo de nuevo.";
+    } else if (result.status === "failed") {
+        statusOutput.value = "No se pudo guardar el espectro en el dispositivo.";
+    } else {
+        throw new Error("El analisis del aplauso no se completo");
+    }
+    document.getElementById("clapSwitch").disabled = !lampStatus.clapTemplateReady;
+    if (!lampStatus.clapTemplateReady) {
+        lampStatus.clapEnabled = false;
+        document.getElementById("clapSwitch").checked = false;
+        document.getElementById("clapVolumeSlider").disabled = true;
+    }
+    button.disabled = false;
+}
+
 async function resetWifiConfiguration() {
     if (!window.confirm("Se borrara la red Wi-Fi guardada y la lampara se reiniciara. ¿Continuar?")) {
         return;
@@ -462,6 +513,10 @@ async function syncDeviceStatus() {
         if (typeof status.on === "boolean" && status.on !== lampStatus.on) {
             lampStatus.on = status.on;
             renderPowerState();
+        }
+        if (typeof status.clapTemplateReady === "boolean") {
+            lampStatus.clapTemplateReady = status.clapTemplateReady;
+            document.getElementById("clapSwitch").disabled = !status.clapTemplateReady;
         }
     } catch (error) {
         if (!statusPollFailed) {

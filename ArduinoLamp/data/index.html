@@ -217,9 +217,13 @@
                 <div class="switch-container" style="align-self: flex-start;">
                     <p id="info">Apagar con Aplauso</p>
                     <label class="switch">
-                        <input type="checkbox" id="clapSwitch" onchange="onClapSwitchChange(event)">
+                        <input type="checkbox" id="clapSwitch" onchange="onClapSwitchChange(event)" disabled>
                         <span class="slider"></span>
                     </label>
+                </div>
+                <div>
+                    <button type="button" id="trainClapButton" onclick="trainClap()">Analizar espectro del aplauso</button>
+                    <output id="clapTrainingStatus" aria-live="polite">Pulsa el boton y da una palmada para registrar su espectro. El apagado funciona sin activar el efecto Audio.</output>
                 </div>
                 <div>
                     <label for="clapVolumeSlider">Calibra el volumen al que se apaga la lampara:</label>
