@@ -217,13 +217,9 @@
                 <div class="switch-container" style="align-self: flex-start;">
                     <p id="info">Apagar con Aplauso</p>
                     <label class="switch">
-                        <input type="checkbox" id="clapSwitch" onchange="onClapSwitchChange(event)" disabled>
+                        <input type="checkbox" id="clapSwitch" onchange="onClapSwitchChange(event)">
                         <span class="slider"></span>
                     </label>
-                </div>
-                <div>
-                    <button type="button" id="trainClapButton" onclick="trainClap()">Analizar espectro del aplauso</button>
-                    <output id="clapTrainingStatus" aria-live="polite">Pulsa el boton y da una palmada para registrar su espectro. El apagado funciona sin activar el efecto Audio.</output>
                 </div>
                 <div>
                     <label for="clapVolumeSlider">Calibra el volumen al que se apaga la lampara:</label>
@@ -247,6 +243,59 @@
                         Sensibilidad Automaticamente</button>
                     <output id="calibrationStatus" aria-live="polite"></output>
                 </div>
+                <section class="audio-section" aria-labelledby="clapAnalysisTitle">
+                    <h2 id="clapAnalysisTitle" class="section-title">Reconocimiento de aplauso (FFT)</h2>
+                    <p class="hint">Graba un aplauso de referencia. La lampara solo se apagara con sonidos cortos
+                        cuyo espectro se parezca al aplauso grabado; otros ruidos fuertes se ignoran.</p>
+                    <div class="button-row">
+                        <button type="button" id="recordClapButton" onclick="onRecordClapClick()">Grabar aplauso</button>
+                        <button type="button" id="clearClapButton" onclick="onClearClapClick()">Borrar aplauso</button>
+                    </div>
+                    <output id="clapRecordStatus" aria-live="polite"></output>
+                    <div>
+                        <label for="clapSimilaritySlider">Similitud minima con el aplauso grabado:</label>
+                        <output id="clapSimilarityValue" for="clapSimilaritySlider">65%</output>
+                        <input type="range" min="30" max="95" step="1" value="65" id="clapSimilaritySlider"
+                            oninput="onClapSimilarityInput(event)" onchange="onClapSimilarityChange(event)">
+                    </div>
+                    <figure class="fft-chart">
+                        <figcaption>Espectro (FFT) del sonido, normalizado a 0 dB en su pico</figcaption>
+                        <ul class="chart-legend" id="fftLegend"></ul>
+                        <div class="chart-frame">
+                            <canvas id="fftChart" tabindex="0"
+                                aria-label="Grafica del espectro del aplauso grabado, del ultimo sonido y de la respuesta del filtro"></canvas>
+                            <div id="fftTooltip" class="chart-tooltip" hidden></div>
+                        </div>
+                    </figure>
+                    <output id="clapEventSummary" aria-live="polite">Aplaude cerca del microfono para ver su espectro.</output>
+                </section>
+                <section class="audio-section" aria-labelledby="filterTitle">
+                    <h2 id="filterTitle" class="section-title">Filtro FIR del microfono</h2>
+                    <p class="hint">Filtro de respuesta finita al impulso aplicado a la senal del microfono antes del
+                        efecto de audio y del reconocimiento de aplausos.</p>
+                    <div class="filter-controls">
+                        <div>
+                            <label for="filterType">Tipo de filtro:</label>
+                            <select id="filterType" onchange="onFilterTypeChange()">
+                                <option value="none">Sin filtro</option>
+                                <option value="lowpass">Pasa bajas</option>
+                                <option value="highpass">Pasa altas</option>
+                                <option value="bandpass">Pasa banda</option>
+                                <option value="bandstop">Rechaza banda</option>
+                            </select>
+                        </div>
+                        <div id="filterFrequencyGroup">
+                            <label id="filterFrequencyLabel" for="filterFrequency">Frecuencia de corte (Hz):</label>
+                            <input type="number" id="filterFrequency" min="20" max="3950" step="10" value="1000">
+                        </div>
+                        <div id="filterUpperGroup">
+                            <label for="filterUpper">Frecuencia superior (Hz):</label>
+                            <input type="number" id="filterUpper" min="20" max="3950" step="10" value="3000">
+                        </div>
+                        <button type="button" id="applyFilterButton" onclick="onApplyFilterClick()">Aplicar filtro</button>
+                    </div>
+                    <output id="filterStatus" aria-live="polite"></output>
+                </section>
             </div>
             <div class="pulse-tab">
                 <div class="switch-container" style="align-self: flex-start;">

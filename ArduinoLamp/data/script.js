@@ -11,7 +11,6 @@ const lampStatus = {
     clapThreshold: 265,
     microphoneGain: 10,
     clapEnabled: false,
-    clapTemplateReady: false,
     pulseBpm: 60,
     pulseSoft: true,
     candleFlicker: true,
@@ -270,6 +269,8 @@ function onBreatheButtonClick() {
 function onAudioButtonClick() {
     showPanelTab("audio-tab", "Configura la sensibilidad del microfono");
     setActiveEffect(lampStatus.effect === "audio" ? "static" : "audio");
+    drawFftChart();
+    pollAudioAnalysis(true);
 }
 
 function onRainbowSpeedChange(event) {
@@ -344,54 +345,473 @@ async function pollCalibrationStatus() {
     sendDataToEsp();
 }
 
-async function trainClap() {
-    const status = document.getElementById("clapTrainingStatus");
-    const button = document.getElementById("trainClapButton");
-    button.disabled = true;
-    status.value = "Preparado: da una palmada ahora (tienes 8 segundos).";
+// ---------------------------------------------------------------------------
+// Clap analysis (FFT) and microphone FIR filter
+// ---------------------------------------------------------------------------
+
+const FFT_SERIES = [
+    { key: "template", label: "Aplauso grabado", colorVar: "--series-template", dashed: false },
+    { key: "event", label: "Ultimo sonido", colorVar: "--series-event", dashed: false },
+    { key: "filter", label: "Respuesta del filtro", colorVar: "--series-filter", dashed: true }
+];
+const CHART_MIN_DB = -80;
+const CHART_MARGIN = { left: 44, right: 14, top: 10, bottom: 24 };
+const BAND_FILTERS = ["bandpass", "bandstop"];
+
+const audioAnalysis = {
+    data: null,
+    signature: "",
+    hoverBin: null,
+    geometry: null,
+    controlsLoaded: false,
+    recording: false,
+    pollInFlight: false,
+    pollFailed: false
+};
+
+const sleep = milliseconds => new Promise(resolve => window.setTimeout(resolve, milliseconds));
+
+function setStatusOutput(id, message, failed = false) {
+    const output = document.getElementById(id);
+    output.value = message;
+    output.classList.toggle("error", failed);
+}
+
+function isAudioTabVisible() {
+    return document.querySelector(".audio-tab").style.display === "flex";
+}
+
+async function fetchAudioAnalysis() {
+    const response = await fetch("/audioAnalysis");
+    if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+    }
+    return response.json();
+}
+
+async function pollAudioAnalysis(force = false) {
+    if (audioAnalysis.pollInFlight || (!force && !isAudioTabVisible())) return;
+    audioAnalysis.pollInFlight = true;
     try {
-        const response = await fetch("/trainClap", { method: "POST" });
+        applyAudioAnalysis(await fetchAudioAnalysis());
+        audioAnalysis.pollFailed = false;
+    } catch (error) {
+        if (!audioAnalysis.pollFailed) {
+            console.error("No se pudo leer el analisis de audio:", error);
+            audioAnalysis.pollFailed = true;
+        }
+    } finally {
+        audioAnalysis.pollInFlight = false;
+    }
+}
+
+function seriesValues(data, key) {
+    if (!data) return null;
+    if (key === "template") return data.template;
+    if (key === "event") return data.event ? data.event.spectrum : null;
+    return data.filter.type === "none" ? null : data.filterResponse;
+}
+
+function applyAudioAnalysis(data) {
+    audioAnalysis.data = data;
+    if (!audioAnalysis.controlsLoaded) {
+        populateAudioControls(data);
+        audioAnalysis.controlsLoaded = true;
+    }
+
+    const signature = [
+        data.event ? data.event.id : 0,
+        data.templateValid,
+        data.templateFilterMatches,
+        data.filter.type,
+        data.filter.frequency,
+        data.filter.upper,
+        data.minimumSimilarity
+    ].join("|");
+    if (signature === audioAnalysis.signature) return;
+    audioAnalysis.signature = signature;
+
+    renderLegendAvailability();
+    drawFftChart();
+    document.getElementById("clapEventSummary").value = describeClapEvent(data);
+    if (!audioAnalysis.recording) {
+        renderTemplateStatus(data);
+    }
+}
+
+function populateAudioControls(data) {
+    document.getElementById("filterType").value = data.filter.type;
+    document.getElementById("filterFrequency").value = data.filter.frequency;
+    document.getElementById("filterUpper").value = data.filter.upper;
+    document.getElementById("clapSimilaritySlider").value = data.minimumSimilarity;
+    document.getElementById("clapSimilarityValue").value = `${data.minimumSimilarity}%`;
+    updateFilterInputs();
+}
+
+function renderTemplateStatus(data) {
+    if (!data.templateValid) {
+        setStatusOutput("clapRecordStatus",
+            "Sin aplauso grabado: por ahora solo se usa la duracion del sonido para reconocerlo.");
+    } else if (!data.templateFilterMatches) {
+        setStatusOutput("clapRecordStatus",
+            "El aplauso se grabo con otro filtro; vuelve a grabarlo para que la comparacion sea precisa.", true);
+    } else {
+        setStatusOutput("clapRecordStatus", "Aplauso de referencia guardado.");
+    }
+}
+
+function describeClapEvent(data) {
+    const event = data.event;
+    if (!event) {
+        return "Aplaude cerca del microfono para ver su espectro.";
+    }
+    switch (event.verdict) {
+        case "template":
+            return "✓ Aplauso grabado como referencia.";
+        case "clap": {
+            let message = event.similarity >= 0
+                ? `✓ Aplauso reconocido: similitud ${event.similarity}% (minimo ${data.minimumSimilarity}%), ${event.durationMs} ms.`
+                : `✓ Sonido corto detectado (${event.durationMs} ms). Graba un aplauso para comparar tambien el espectro.`;
+            if (event.turnedOff) {
+                message += " La lampara se apago.";
+            } else if (!lampStatus.clapEnabled) {
+                message += " Activa \"Apagar con Aplauso\" para que apague la lampara.";
+            }
+            return message;
+        }
+        case "spectrum":
+            return `✕ Ignorado: el espectro no se parece al aplauso (similitud ${event.similarity}%, minimo ${data.minimumSimilarity}%).`;
+        case "tooLong":
+            return `✕ Ignorado: el sonido duro demasiado para ser un aplauso (${event.durationMs} ms, maximo ${data.maxClapMs} ms).`;
+        default:
+            return "";
+    }
+}
+
+function buildFftLegend() {
+    const legend = document.getElementById("fftLegend");
+    const styles = getComputedStyle(legend.closest(".fft-chart"));
+    for (const series of FFT_SERIES) {
+        const item = document.createElement("li");
+        item.dataset.series = series.key;
+        const key = document.createElement("span");
+        key.className = series.dashed ? "line-key dashed" : "line-key";
+        key.style.color = styles.getPropertyValue(series.colorVar).trim();
+        const label = document.createElement("span");
+        label.textContent = series.label;
+        item.append(key, label);
+        legend.appendChild(item);
+    }
+}
+
+function renderLegendAvailability() {
+    for (const series of FFT_SERIES) {
+        const item = document.querySelector(`#fftLegend li[data-series="${series.key}"]`);
+        item?.classList.toggle("unavailable", !seriesValues(audioAnalysis.data, series.key));
+    }
+}
+
+function formatHz(hz) {
+    return hz >= 1000 ? `${Number((hz / 1000).toFixed(1))}k` : `${Math.round(hz)}`;
+}
+
+function drawFftChart() {
+    const canvas = document.getElementById("fftChart");
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (width === 0 || height === 0) return;  // Tab hidden; redrawn when shown.
+
+    const styles = getComputedStyle(canvas.closest(".fft-chart"));
+    const color = name => styles.getPropertyValue(name).trim();
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+    const context = canvas.getContext("2d");
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.clearRect(0, 0, width, height);
+
+    const data = audioAnalysis.data;
+    const sampleRate = data ? data.sampleRate : 8000;
+    const fftSize = data ? data.fftSize : 256;
+    const nyquist = sampleRate / 2;
+    const binHz = sampleRate / fftSize;
+    const bins = fftSize / 2;
+    const plotWidth = width - CHART_MARGIN.left - CHART_MARGIN.right;
+    const plotHeight = height - CHART_MARGIN.top - CHART_MARGIN.bottom;
+    const x = hz => CHART_MARGIN.left + (hz / nyquist) * plotWidth;
+    const y = db => CHART_MARGIN.top + (Math.max(CHART_MIN_DB, Math.min(0, db)) / CHART_MIN_DB) * plotHeight;
+    audioAnalysis.geometry = { plotWidth, nyquist, binHz, bins, x, y };
+
+    // Recessive grid and axes.
+    context.font = "11px system-ui, -apple-system, 'Segoe UI', sans-serif";
+    context.fillStyle = color("--chart-text-secondary");
+    context.lineWidth = 1;
+    context.textAlign = "right";
+    context.textBaseline = "middle";
+    for (let db = 0; db >= CHART_MIN_DB; db -= 20) {
+        const lineY = Math.round(y(db)) + 0.5;
+        context.strokeStyle = db === CHART_MIN_DB ? color("--chart-axis") : color("--chart-grid");
+        context.beginPath();
+        context.moveTo(CHART_MARGIN.left, lineY);
+        context.lineTo(width - CHART_MARGIN.right, lineY);
+        context.stroke();
+        context.fillText(`${db} dB`, CHART_MARGIN.left - 6, lineY);
+    }
+    const tickStep = plotWidth < 360 ? 1000 : 500;
+    context.textAlign = "center";
+    context.textBaseline = "top";
+    context.strokeStyle = color("--chart-axis");
+    for (let hz = 0; hz <= nyquist; hz += tickStep) {
+        const tickX = Math.round(x(hz)) + 0.5;
+        context.beginPath();
+        context.moveTo(tickX, y(CHART_MIN_DB));
+        context.lineTo(tickX, y(CHART_MIN_DB) + 4);
+        context.stroke();
+        context.fillText(hz === nyquist ? `${formatHz(hz)} Hz` : formatHz(hz), tickX, y(CHART_MIN_DB) + 7);
+    }
+
+    const available = FFT_SERIES.filter(series => seriesValues(data, series.key));
+    if (available.length === 0) {
+        context.textAlign = "center";
+        context.textBaseline = "middle";
+        context.fillText("Sin datos todavia: graba o haz un aplauso", CHART_MARGIN.left + plotWidth / 2,
+            CHART_MARGIN.top + plotHeight / 2);
+        return;
+    }
+
+    // Series lines (bin 0 is DC and is skipped).
+    context.lineWidth = 2;
+    context.lineJoin = "round";
+    context.lineCap = "round";
+    for (const series of available) {
+        const values = seriesValues(data, series.key);
+        context.strokeStyle = color(series.colorVar);
+        context.setLineDash(series.dashed ? [5, 4] : []);
+        context.beginPath();
+        for (let bin = 1; bin < bins; bin++) {
+            const pointX = x(bin * binHz);
+            const pointY = y(values[bin]);
+            if (bin === 1) context.moveTo(pointX, pointY);
+            else context.lineTo(pointX, pointY);
+        }
+        context.stroke();
+    }
+    context.setLineDash([]);
+
+    // Crosshair and markers at the hovered bin.
+    const tooltip = document.getElementById("fftTooltip");
+    if (audioAnalysis.hoverBin === null) {
+        tooltip.hidden = true;
+        return;
+    }
+    const hoverX = Math.round(x(audioAnalysis.hoverBin * binHz)) + 0.5;
+    context.strokeStyle = color("--chart-text-secondary");
+    context.lineWidth = 1;
+    context.beginPath();
+    context.moveTo(hoverX, CHART_MARGIN.top);
+    context.lineTo(hoverX, y(CHART_MIN_DB));
+    context.stroke();
+    for (const series of available) {
+        const pointY = y(seriesValues(data, series.key)[audioAnalysis.hoverBin]);
+        context.beginPath();
+        context.arc(hoverX, pointY, 4, 0, Math.PI * 2);
+        context.fillStyle = color(series.colorVar);
+        context.fill();
+        context.lineWidth = 2;
+        context.strokeStyle = color("--chart-surface");
+        context.stroke();
+    }
+    renderFftTooltip(available, hoverX, width);
+}
+
+function renderFftTooltip(available, hoverX, width) {
+    const tooltip = document.getElementById("fftTooltip");
+    const { binHz } = audioAnalysis.geometry;
+    const styles = getComputedStyle(tooltip.closest(".fft-chart"));
+    tooltip.replaceChildren();
+
+    const title = document.createElement("div");
+    title.className = "tooltip-title";
+    title.textContent = `${Math.round(audioAnalysis.hoverBin * binHz)} Hz`;
+    tooltip.appendChild(title);
+    for (const series of available) {
+        const row = document.createElement("div");
+        row.className = "tooltip-row";
+        const key = document.createElement("span");
+        key.className = series.dashed ? "line-key dashed" : "line-key";
+        key.style.color = styles.getPropertyValue(series.colorVar).trim();
+        const value = document.createElement("strong");
+        value.textContent = `${seriesValues(audioAnalysis.data, series.key)[audioAnalysis.hoverBin]} dB`;
+        const label = document.createElement("span");
+        label.textContent = series.label;
+        row.append(key, value, label);
+        tooltip.appendChild(row);
+    }
+
+    tooltip.hidden = false;
+    const tooltipWidth = tooltip.offsetWidth;
+    const left = hoverX + 12 + tooltipWidth > width ? hoverX - 12 - tooltipWidth : hoverX + 12;
+    tooltip.style.left = `${Math.max(0, left)}px`;
+}
+
+function setFftHoverBin(bin) {
+    const geometry = audioAnalysis.geometry;
+    if (bin !== null && geometry) {
+        bin = Math.max(1, Math.min(geometry.bins - 1, bin));
+    }
+    if (bin === audioAnalysis.hoverBin) return;
+    audioAnalysis.hoverBin = bin;
+    drawFftChart();
+}
+
+function setupFftChartInteraction() {
+    const canvas = document.getElementById("fftChart");
+    canvas.addEventListener("pointermove", event => {
+        const geometry = audioAnalysis.geometry;
+        if (!geometry) return;
+        const rect = canvas.getBoundingClientRect();
+        const hz = (event.clientX - rect.left - CHART_MARGIN.left) / geometry.plotWidth * geometry.nyquist;
+        setFftHoverBin(Math.round(hz / geometry.binHz));
+    });
+    canvas.addEventListener("pointerleave", () => setFftHoverBin(null));
+    canvas.addEventListener("blur", () => setFftHoverBin(null));
+    canvas.addEventListener("keydown", event => {
+        const geometry = audioAnalysis.geometry;
+        if (!geometry) return;
+        const current = audioAnalysis.hoverBin ?? Math.floor(geometry.bins / 2);
+        const step = event.shiftKey ? 8 : 1;
+        if (event.key === "ArrowRight") setFftHoverBin(current + step);
+        else if (event.key === "ArrowLeft") setFftHoverBin(current - step);
+        else if (event.key === "Escape") setFftHoverBin(null);
+        else return;
+        event.preventDefault();
+    });
+    window.addEventListener("resize", drawFftChart);
+}
+
+async function onRecordClapClick() {
+    const button = document.getElementById("recordClapButton");
+    button.disabled = true;
+    audioAnalysis.recording = true;
+    setStatusOutput("clapRecordStatus", "Grabando: aplaude una vez cerca del microfono...");
+    try {
+        const response = await fetch("/recordClap", { method: "POST" });
         if (!response.ok) {
             throw new Error(`HTTP ${response.status}`);
         }
-        await pollClapTrainingStatus();
+        const deadline = Date.now() + 9000;
+        let data;
+        do {
+            await sleep(300);
+            data = await fetchAudioAnalysis();
+        } while (data.recordStatus === "recording" && Date.now() < deadline);
+
+        audioAnalysis.recording = false;
+        applyAudioAnalysis(data);
+        if (data.recordStatus === "recorded") {
+            setStatusOutput("clapRecordStatus",
+                "✓ Aplauso grabado. Desde ahora solo los sonidos con un espectro parecido apagaran la lampara.");
+        } else if (data.recordStatus === "timeout") {
+            setStatusOutput("clapRecordStatus",
+                "No se detecto ningun aplauso. Aplaude mas fuerte, sube la ganancia o baja el volumen de apagado.", true);
+        } else {
+            setStatusOutput("clapRecordStatus", "La grabacion se cancelo.", true);
+        }
     } catch (error) {
-        console.error("No se pudo analizar el espectro del aplauso:", error);
-        status.value = `Error: ${error.message}`;
+        console.error("No se pudo grabar el aplauso:", error);
+        setStatusOutput("clapRecordStatus", `Error al grabar el aplauso: ${error.message}`, true);
+    } finally {
+        audioAnalysis.recording = false;
         button.disabled = false;
     }
 }
 
-async function pollClapTrainingStatus() {
-    const statusOutput = document.getElementById("clapTrainingStatus");
-    const button = document.getElementById("trainClapButton");
-    const response = await fetch("/clapTrainingStatus");
+async function onClearClapClick() {
+    if (!window.confirm("¿Borrar el aplauso grabado?")) return;
+    try {
+        const response = await fetch("/clapTemplate", { method: "DELETE" });
+        if (!response.ok) {
+            throw new Error(await response.text() || `HTTP ${response.status}`);
+        }
+        await pollAudioAnalysis(true);
+    } catch (error) {
+        console.error("No se pudo borrar el aplauso:", error);
+        setStatusOutput("clapRecordStatus", `Error al borrar el aplauso: ${error.message}`, true);
+    }
+}
+
+async function postAudioSettings(settings) {
+    const response = await fetch("/audioSettings", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(settings)
+    });
     if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
+        throw new Error(await response.text() || `HTTP ${response.status}`);
     }
-    const result = await response.json();
-    lampStatus.clapTemplateReady = result.ready === true;
-    if (result.status === "waiting") {
-        statusOutput.value = "Escuchando... da una palmada ahora.";
-        await new Promise(resolve => window.setTimeout(resolve, 300));
-        return pollClapTrainingStatus();
+}
+
+function onClapSimilarityInput(event) {
+    document.getElementById("clapSimilarityValue").value = `${event.target.value}%`;
+}
+
+async function onClapSimilarityChange(event) {
+    try {
+        await postAudioSettings({ minimumSimilarity: event.target.value });
+        await pollAudioAnalysis(true);
+    } catch (error) {
+        console.error("No se pudo guardar la similitud minima:", error);
+        setStatusOutput("clapRecordStatus", `Error al guardar la similitud: ${error.message}`, true);
     }
-    if (result.status === "complete") {
-        statusOutput.value = "Espectro del aplauso guardado.";
-    } else if (result.status === "timeout") {
-        statusOutput.value = "No se detecto una palmada. Intentalo de nuevo.";
-    } else if (result.status === "failed") {
-        statusOutput.value = "No se pudo guardar el espectro en el dispositivo.";
-    } else {
-        throw new Error("El analisis del aplauso no se completo");
+}
+
+function updateFilterInputs() {
+    const type = document.getElementById("filterType").value;
+    const isBand = BAND_FILTERS.includes(type);
+    document.getElementById("filterFrequencyGroup").hidden = type === "none";
+    document.getElementById("filterUpperGroup").hidden = !isBand;
+    document.getElementById("filterFrequencyLabel").textContent =
+        isBand ? "Frecuencia inferior (Hz):" : "Frecuencia de corte (Hz):";
+}
+
+function onFilterTypeChange() {
+    updateFilterInputs();
+}
+
+async function onApplyFilterClick() {
+    const type = document.getElementById("filterType").value;
+    const frequency = Math.round(Number(document.getElementById("filterFrequency").value));
+    const upper = Math.round(Number(document.getElementById("filterUpper").value));
+    const inRange = value => Number.isFinite(value) && value >= 20 && value <= 3950;
+
+    if (type !== "none" && !inRange(frequency)) {
+        setStatusOutput("filterStatus", "La frecuencia debe estar entre 20 y 3950 Hz.", true);
+        return;
     }
-    document.getElementById("clapSwitch").disabled = !lampStatus.clapTemplateReady;
-    if (!lampStatus.clapTemplateReady) {
-        lampStatus.clapEnabled = false;
-        document.getElementById("clapSwitch").checked = false;
-        document.getElementById("clapVolumeSlider").disabled = true;
+    if (BAND_FILTERS.includes(type) && (!inRange(upper) || upper < frequency + 50)) {
+        setStatusOutput("filterStatus",
+            "La frecuencia superior debe estar entre 20 y 3950 Hz y al menos 50 Hz por encima de la inferior.", true);
+        return;
     }
-    button.disabled = false;
+
+    const settings = { filterType: type };
+    if (type !== "none") settings.filterFrequency = frequency;
+    if (BAND_FILTERS.includes(type)) settings.filterUpper = upper;
+    const button = document.getElementById("applyFilterButton");
+    button.disabled = true;
+    try {
+        await postAudioSettings(settings);
+        await pollAudioAnalysis(true);
+        const data = audioAnalysis.data;
+        setStatusOutput("filterStatus", data && data.templateValid && !data.templateFilterMatches
+            ? "✓ Filtro aplicado. Vuelve a grabar el aplauso con este filtro."
+            : "✓ Filtro aplicado.");
+    } catch (error) {
+        console.error("No se pudo aplicar el filtro:", error);
+        setStatusOutput("filterStatus", `Error al aplicar el filtro: ${error.message}`, true);
+    } finally {
+        button.disabled = false;
+    }
 }
 
 async function resetWifiConfiguration() {
@@ -412,6 +832,7 @@ async function resetWifiConfiguration() {
         button.disabled = false;
     }
 }
+
 
 function onPulseButtonClick() {
     showPanelTab("pulse-tab", "Configura el ritmo del pulso");
@@ -514,10 +935,6 @@ async function syncDeviceStatus() {
             lampStatus.on = status.on;
             renderPowerState();
         }
-        if (typeof status.clapTemplateReady === "boolean") {
-            lampStatus.clapTemplateReady = status.clapTemplateReady;
-            document.getElementById("clapSwitch").disabled = !status.clapTemplateReady;
-        }
     } catch (error) {
         if (!statusPollFailed) {
             console.error("No se pudo leer el estado de la lampara:", error);
@@ -564,4 +981,10 @@ document.addEventListener("DOMContentLoaded", () => {
     renderPowerState();
     updateColorUI("#ffffff", false);
     window.setInterval(syncDeviceStatus, 1000);
+
+    buildFftLegend();
+    setupFftChartInteraction();
+    updateFilterInputs();
+    pollAudioAnalysis(true);
+    window.setInterval(pollAudioAnalysis, 800);
 });
